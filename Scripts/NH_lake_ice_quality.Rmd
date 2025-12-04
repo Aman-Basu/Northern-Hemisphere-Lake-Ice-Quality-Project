@@ -1,0 +1,996 @@
+---
+title: "NH_lake_ice_quality"
+author: "Aman Basu"
+date: "2025-06-03"
+output: html_document
+---
+
+# Northern Hemisphere Lake Ice Quality
+
+the Following packages are required for running the codes:
+
+```{r}
+#| message: false
+#| warning: false
+
+library(here)         # Relative file paths (project root management)
+library(sf)           # Simple features for spatial vector data
+library(raster)       # Raster data manipulation and analysis
+library(exactextractr) # Fast, accurate raster extraction for polygons
+library(tidyverse)    # Data manipulation, wrangling, plotting
+library(zoo)          # Time series functions (e.g., rolling means)
+library(geosphere)
+
+library(caret)        # Machine learning workflow and model tuning
+library(glmnet)       # Regularized regression: elastic-net
+library(mgcv)         # Generalized additive models (GAMs)
+library(rpart)        # Decision tree modeling
+library(doParallel)   # Parallel processing backend for foreach
+library(randomForest) # Random forest algorithm
+```
+
+## Reading required data
+
+The files required for analysis is shared in the following link below;
+
+\<link will be published after acceptance of the paper\>
+
+Paste the files and folders in "Data" directory to run the script
+
+## Data curation for *in-situ* lake ice measurements
+
+```{r}
+#| message: false
+#| warning: false
+
+# In-situ mesurments of all ice quality data
+ice_quality_data <- read_csv(here("Data","ice_quality_data_master.csv"))
+
+
+ice_hylak <- ice_quality_data %>% 
+  drop_na(Hylak_id) %>%               # keep rows with valid Hydrolake IDs
+  group_by(Hylak_id, date) %>%        # group by lake and date
+  
+  # Mean values of ice quality within the a lake on a same date
+  summarise(
+    lat = mean(lat, na.rm = TRUE),   # mean latitude
+    lon = mean(lon, na.rm = TRUE),   # mean longitude
+    snow_depth_cm = mean(snow_depth_cm, na.rm = T), 
+    white_cm = mean(white_cm, na.rm = TRUE),            # mean white ice
+    black_cm = mean(black_cm, na.rm = TRUE),            # mean black ice
+    total_cm = mean(total_cm, na.rm = TRUE),            # mean total ice
+    lake_name = first(lake_name),                        # first lake name
+    site = str_c(site, collapse = ", "),                 # concatenate sites
+    country = first(country)                             # first country
+  ) %>% 
+  ungroup() %>%  # remove grouping
+  mutate(doy_sep1 = as.numeric(difftime(date,if_else(month(date) > 8,
+              ymd(paste0(year(date),"-09-01")),     # Sep 1 current year if after Aug
+              ymd(paste0(year(date) - 1,"-09-01"))),  # else Sep 1 previous year
+      units = "days")),
+      
+  #Total - black will only change white ice values where white+black!=Total
+    white_cm = total_cm - black_cm) %>%     # recalc white ice thickness
+  
+  # fix for cases white+black!=Total which has generated negetive values
+  mutate(white_cm = ifelse(white_cm < 0, 0, white_cm)) %>%
+  drop_na(white_cm, black_cm)  # drop missing ice data
+```
+
+### Combine meteorology, lake morphology, and lake surrounding land use data
+
+This long nested for loop dose the following things in sequence:
+
+1.  Read lake-wise (by Hylak_Id) convert and combine six types of meteorological data into a time series obtained from ERA5 product extracted using Google Earth Engine in a .csv format
+
+2.  Read required (112 lakes) HydroLAKES shape file for adding lake morphology values and creating a 10km buffer ring around the lake
+
+3.  Read 1950-2019 land use .tiff files and merge the data the to the step 1 and 2 combined data and save files each lake predictors in `lakewise_met_mor_land` folder
+
+```{r}
+#| message: false
+#| warning: false
+
+# Range of the years each lakes have been sampled 
+ice_av_ts_range_hylak <- read.csv(here("Data","ice_av_ts_range_hylak_4.csv"))
+
+# Process each lake in turn
+for (j in 1:nrow(ice_av_ts_range_hylak)) {
+  index <- j
+  
+  ## Read and combine ERA5 CSVs for each lake 
+  lake_ERA5_file_path <- list.files(
+    here("Data", "lakewise_ERA5"),  
+    pattern = paste0("(^|[^0-9])", ice_av_ts_range_hylak[index,1], "([^0-9]|$)"), 
+    full.names = TRUE
+  )
+  list_data   <- lapply(lake_ERA5_file_path, read.csv)
+  lake_ERA5   <- do.call(rbind, list_data)
+  
+  ## Pivot to wide format and compute meteorological variables
+  lake_ERA5_wide <- lake_ERA5 %>% 
+    select(date, variable, value) %>% 
+    pivot_wider(names_from = variable, values_from = value) %>% 
+    mutate(
+      Hylak_id     = ice_av_ts_range_hylak[index,1],
+      tave_c       = temperature_2m - 273.15,
+      tmax_c       = temperature_2m_max - 273.15,
+      tmin_c       = temperature_2m_min - 273.15,
+      precip_m_day = total_precipitation_sum,
+      srad_w_m2    = surface_solar_radiation_downwards_sum / 86400,
+      snw_m        = snowfall_sum,
+      snw_den_kg_m3= snow_density,
+      wnd_spd_m_s  = sqrt(u_component_of_wind_10m^2 + v_component_of_wind_10m^2),
+      date         = as.Date(date)
+    ) %>% 
+    select(Hylak_id, date, tave_c, tmax_c, tmin_c, srad_w_m2,
+           precip_m_day, snw_m, snw_den_kg_m3, wnd_spd_m_s)
+  
+  ## Assign land‐use year (capped at 2019)
+  hylak_ERA5 <- lake_ERA5_wide %>%  
+    mutate(
+      landuse_year = if_else(month(date) >= 7, year(date), year(date) - 1),
+      landuse_year = pmin(landuse_year, 2019)
+    )
+  
+  ## Load and project the Hydrolakes shapefile
+  hylak_shp_req <- st_read(here("Data","hydrolakes_req","hylak_shapefile_req.shp")) %>% 
+    st_make_valid() %>% 
+    st_transform(crs = 4326)
+  hylak_lake_req <- st_geometry(filter(hylak_shp_req, Hylak_id == ice_av_ts_range_hylak[index,1]))
+  
+  ## Create 10 km buffer ring and expanded bounding box
+  buffered_polygon <- st_buffer(hylak_lake_req, dist = 10000)
+  buffered_ring    <- st_difference(buffered_polygon, hylak_lake_req)
+  bbox             <- st_bbox(hylak_lake_req)
+  expanded_bbox    <- bbox + c(-0.25, -0.25, 0.25, 0.25)
+  expanded_bbox_sf <- st_as_sfc(st_bbox(expanded_bbox, crs = st_crs(4326)))
+  bbox_extent      <- as(extent(st_bbox(expanded_bbox_sf)), "SpatialPolygons")
+  
+  ## List land‐use TIFFs and extract their years
+  tiff_directory <- here("Data", "hildap_GLOB-v1.0_lulc-states")
+  tiff_files     <- list.files(path = tiff_directory, pattern = "\\.tif$", full.names = TRUE)
+  get_year_from_filename <- function(file) regmatches(file, regexpr("\\d{4}", file))
+  years          <- sapply(tiff_files, get_year_from_filename)
+  
+  ## Define all land‐use categories
+  all_categories <- data.frame(
+    Label = c("ocean","urban","cropland","pasture/rangeland",
+              "forest","unmanaged grass/shrubland",
+              "sparse/no vegetation","water","no data"),
+    stringsAsFactors = FALSE
+  )
+  
+  ## Compute pixel counts and percentage cover per category per year
+  all_pixel_count_dfs <- list()
+  for (i in seq_along(tiff_files)) {
+    raster_file  <- raster(tiff_files[i])
+    year         <- years[i]
+    cropped_r    <- crop(raster_file, bbox_extent)
+    vals_list    <- exact_extract(cropped_r, buffered_ring)
+    combined_vals<- do.call(rbind, vals_list)
+    total_pixels <- nrow(combined_vals)
+    
+    pixel_count_df <- as.data.frame(table(combined_vals$value)) %>%
+      setNames(c("Category","Pixel_Count")) %>%
+      mutate(Category = as.numeric(as.character(Category))) %>%
+      left_join(
+        data.frame(Category = c(0,11,22,33,44,55,66,77,99),
+                   Label = c("ocean","urban","cropland","pasture/rangeland",
+                             "forest","unmanaged grass/shrubland",
+                             "sparse/no vegetation","water","no data")),
+        by = "Category"
+      ) %>% 
+      select(Label, Pixel_Count) %>% 
+      full_join(all_categories, by = "Label") %>% 
+      replace_na(list(Pixel_Count = 0)) %>% 
+      mutate(
+        Percentage_Cover = Pixel_Count / total_pixels * 100,
+        Year             = year
+      )
+    
+    all_pixel_count_dfs[[year]] <- pixel_count_df
+  }
+  
+  ## Reshape land‐use data wide and combine similar classes
+  combined_pixel_count_df <- do.call(rbind, all_pixel_count_dfs)
+  wide_pixel_count_df    <- combined_pixel_count_df %>% 
+    select(Year, Label, Percentage_Cover) %>% 
+    pivot_wider(names_from = Label, values_from = Percentage_Cover, values_fill = 0) %>% 
+    rename(landuse_year = Year) %>% 
+    mutate(landuse_year = as.numeric(landuse_year)) %>% 
+    mutate(
+      grassland = `pasture/rangeland` + `unmanaged grass/shrubland`,
+      water     = ocean + water
+    ) %>% 
+    select(landuse_year, urban, cropland, grassland,
+           barren = `sparse/no vegetation`, forest, water)
+  
+  ## Join ERA5 data with land‐use percentages
+  hylak_ERA5_landuse <- left_join(hylak_ERA5, wide_pixel_count_df, by = "landuse_year")
+  
+  ## Extract average bathymetry within 5 km of lake centroid (This section is not needed for analysis but added for reproducibility of values at 10E-13 to 10E-18 decimal points)
+  globathy_raster_file <- raster(here("Data","bathymetry_req",
+                                      paste0(ice_av_ts_range_hylak[index,1],"_bathymetry.tif")))
+  lat_lon     <- ice_av_ts_range_hylak[index,] %>% select(lat, lon)
+  points_sf   <- st_as_sf(lat_lon, coords = c("lon","lat"), crs = crs(globathy_raster_file))
+  buffer_pts  <- st_buffer(points_sf, dist = 5000)
+  depth_vals  <- raster::extract(globathy_raster_file, buffer_pts, fun = mean, na.rm = TRUE)
+  hylak_ERA5_landuse_globathy <- hylak_ERA5_landuse %>% 
+    mutate(av_depth_local_m = as.numeric(depth_vals[1]))
+  
+  ## Add static morphometry attributes and save results
+  hylak_ERA5_landuse_globathy_morphs <- hylak_ERA5_landuse_globathy %>% 
+    left_join(st_drop_geometry(hylak_shp_req), by = "Hylak_id") %>% 
+    select(Hylak_id:water, av_depth_local_m, Lake_area:Vol_total,
+           Depth_avg, Elevation, Wshd_area)
+  
+  write_csv(
+    hylak_ERA5_landuse_globathy_morphs,
+    here("Data","lakewise_met_mor_land", paste0("hylak_", ice_av_ts_range_hylak[index,1], "_all.csv"))
+  )
+}
+
+```
+
+### Antecedents calculations
+
+This section dose the following things in sequence:
+
+1.  convert the predictors max min temperature to temperature range and total prescription to snowfall and rainfall.
+
+2.  Calculate antecedent values and save the files to `antecedents` folder.
+
+```{r}
+#| message: false
+#| warning: false
+
+
+# Read lake sampling metadata and compute point coordinates
+ice_av_ts_range_hylak <- read.csv(here("Data","ice_av_ts_range_hylak_4.csv"))
+ice_coords <- st_coordinates(
+  ice_av_ts_range_hylak %>% 
+    st_as_sf(coords = c('lon','lat'), crs = 4326)
+)
+
+# Load coastline shapefile and extract its vertex coordinates (This section is not needed for analysis but added for reproducibility of values at 10E-13 to 10E-18 decimal points)
+coastline    <- read_sf(here("Data","coasline","NA_EU_coast.shp")) %>% st_set_crs(4326)
+coast_coords <- coastline %>% select(geometry) %>% 
+  st_coordinates(.)
+coast_coords <- coast_coords[,1:2]
+
+# Compute distance from each lake to the nearest coastline (This section is not needed for analysis but added for reproducibility of values at 10E-13 to 10E-18 decimal points)
+dist <- dist2Line(p = ice_coords, line = coast_coords)
+ice_hylak_coast <- ice_av_ts_range_hylak %>% 
+  cbind(coast_dist_m = dist[,1]) %>% 
+  mutate(coast_dist_km = coast_dist_m / 1000) %>% 
+  select(Hylak_id, coast_dist_km)
+
+# Read and combine all meteorology‐landuse‐morphometry‐ice CSVs
+csv_dir    <- here("Data","lakewise_met_mor_land")
+csv_files  <- list.files(path = csv_dir, pattern = "\\.csv$", full.names = TRUE)
+combined_df <- csv_files %>% 
+  lapply(read.csv) %>% 
+  bind_rows() %>% 
+  mutate(date = as.Date(date))
+
+# Merge ice observations and coastline distance, then compute derived vars
+meteo_land_morpho_ice <- combined_df %>%
+  left_join(ice_hylak,           by = c("Hylak_id","date")) %>%
+  left_join(ice_hylak_coast,     by = "Hylak_id") %>% # ice_hylak_coast is not required 
+  mutate(
+    trange_c = tmax_c - tmin_c,
+    rain_cm  = (precip_m_day - snw_m) * 100,
+    snw_cm   = snw_m * 100
+  ) %>%
+  select(
+    Hylak_id, date, doy_sep1, tave_c, trange_c, rain_cm, snw_cm,
+    srad_w_m2, wnd_spd_m_s, urban:water,
+    coast_dist_km, av_depth_local_m:Wshd_area,
+    snow_depth_cm:total_cm
+  )
+
+# Prepare predictor‐only dataframe for rolling‐mean calculations
+meteo_ice <- meteo_land_morpho_ice %>%
+  select(Hylak_id:wnd_spd_m_s, snow_depth_cm:total_cm, -doy_sep1)
+
+# Save invariant morpho‐land variables by date
+invariants_date_morpho_land <- meteo_land_morpho_ice %>%
+  select(Hylak_id, date, doy_sep1, urban:Wshd_area) %>%
+  drop_na(doy_sep1)
+
+write_csv(
+  invariants_date_morpho_land,
+  here("Data","invariants","invariants_date_morpho_land.csv")
+)
+
+# Define rolling‐mean function for a set of predictors
+cols <- c("tave_c","trange_c","rain_cm","snw_cm","wnd_spd_m_s","srad_w_m2")
+save_rolling_mean_with_lag <- function(df, cols, n) {
+  df_roll <- df %>%
+    mutate(across(
+      all_of(cols),
+      ~ rollapplyr(lag(.x, 1), width = n, FUN = mean,
+                   fill = NA, align = "right", na.rm = TRUE),
+      .names = "{col}"
+    )) %>%
+    drop_na(snow_depth_cm:total_cm)
+  
+  write.csv(
+    df_roll,
+    here("Data","antecedents", paste0("rolling_mean_lag1_n_", n, ".csv")),
+    row.names = FALSE
+  )
+}
+
+# Generate rolling‐mean CSVs for specified window sizes
+n_values <- c(1,3,7,15,30,45,60,75,90,105,120,135,150,165,180,195,210)
+for (n in n_values) {
+  save_rolling_mean_with_lag(meteo_ice, cols, n)
+}
+```
+
+This section dose the following things in sequence:
+
+1.  read the invariant predictors.
+
+2.  Combined the antecedents meteorological predictors with the invariant predictors and combine into a list `csv_list`
+
+3.  This `csv_list` is used for building the models
+
+```{r}
+#| message: false
+#| warning: false
+
+# Load invariant morpho‐land variables
+# Here unused predictors are removed
+morpho_land_ice <- read_csv(here("Data","invariants","invariants_date_morpho_land.csv")) %>%
+  select(-coast_dist_km, -av_depth_local_m, -Wshd_area) 
+
+# List antecedent rolling‐mean CSVs
+csv_files <- list.files(path = here("Data","antecedents"), pattern = "\\.csv$", full.names = TRUE)
+
+# Read, merge with morpho_land_ice, and drop rows with missing values
+csv_list <- lapply(csv_files, function(file) {
+  read_csv(file) %>%
+    left_join(morpho_land_ice, by = c("Hylak_id", "date")) %>%
+    na.omit()
+})
+
+# Name list elements after their filenames
+names(csv_list) <- basename(csv_files)
+```
+
+## Machine Learning Models
+
+We tested the following five machine learning algorithms to train and test the ice quality regression models:
+
+-   Elastic-Net
+
+-   GAM (Generalized Additive Model)
+
+-   Decision Tree
+
+-   KNN (K-Nearest Neighbors)
+
+-   Random Forest
+
+### Elastic-Net
+
+```{r}
+#| message: false
+#| warning: false
+
+# Initialize performance metrics storage
+results <- data.frame(
+  file_name        = character(), 
+  r_squared_black  = numeric(),
+  mae_black        = numeric(), 
+  rmse_black       = numeric(),
+  r_squared_white  = numeric(),
+  mae_white        = numeric(), 
+  rmse_white       = numeric(),
+  r_squared_snow   = numeric(), 
+  mae_snow         = numeric(), 
+  rmse_snow        = numeric()
+)
+
+# Set up cross‐validation and tuning parameters
+train_control <- trainControl(method = "cv", number = 10)
+alpha_value   <- 0.5
+tune_grid     <- expand.grid(
+  alpha  = alpha_value,
+  lambda = seq(0.001, 0.1, length = 20)
+)
+
+# Prepare list to store fitted models
+antecedents_all_models_enet <- list()
+
+# Loop through each antecedent dataset
+for (i in seq_along(csv_list)) {
+  
+  # Extract predictors and targets
+  # here water is removed as not used as predicter in the final model
+  predictors      <- csv_list[[i]] %>% select(doy_sep1, tave_c:wnd_spd_m_s, urban:Elevation, -water)
+  targets_black   <- csv_list[[i]]$black_cm
+  targets_white   <- csv_list[[i]]$white_cm
+  targets_snow    <- csv_list[[i]]$snow_depth_cm
+  
+  # Create training/testing splits
+  set.seed(1324)
+  train_idx_black <- createDataPartition(targets_black, p = 0.8, list = FALSE)
+  train_idx_white <- createDataPartition(targets_white, p = 0.8, list = FALSE)
+  train_idx_snow  <- createDataPartition(targets_snow,  p = 0.8, list = FALSE)
+  
+  train_black <- data.frame(predictors[train_idx_black, ], target = targets_black[train_idx_black])
+  test_black  <- data.frame(predictors[-train_idx_black,], target = targets_black[-train_idx_black])
+  
+  train_white <- data.frame(predictors[train_idx_white, ], target = targets_white[train_idx_white])
+  test_white  <- data.frame(predictors[-train_idx_white,], target = targets_white[-train_idx_white])
+  
+  train_snow  <- data.frame(predictors[train_idx_snow, ],  target = targets_snow[train_idx_snow])
+  test_snow   <- data.frame(predictors[-train_idx_snow,],   target = targets_snow[-train_idx_snow])
+  
+  # Fit Elastic Net models with hyperparameter tuning
+  model_black <- train(
+    target ~ ., data = train_black, method = "glmnet",
+    trControl = train_control, tuneGrid = tune_grid,
+    preProcess = c("center", "scale")
+  )
+  model_white <- train(
+    target ~ ., data = train_white, method = "glmnet",
+    trControl = train_control, tuneGrid = tune_grid,
+    preProcess = c("center", "scale")
+  )
+  model_snow <- train(
+    target ~ ., data = train_snow,  method = "glmnet",
+    trControl = train_control, tuneGrid = tune_grid,
+    preProcess = c("center", "scale")
+  )
+  
+  # Store models for later use
+  antecedents_all_models_enet[[names(csv_list)[i]]] <- list(
+    black = model_black,
+    white = model_white,
+    snow  = model_snow
+  )
+  
+  # Generate predictions on hold‐out sets
+  pred_black <- predict(model_black, newdata = test_black)
+  pred_white <- predict(model_white, newdata = test_white)
+  pred_snow  <- predict(model_snow,  newdata = test_snow)
+  
+  # Compute performance metrics
+  r2_black <- R2(pred_black, test_black$target)
+  mae_b    <- MAE(pred_black, test_black$target)
+  rmse_b   <- RMSE(pred_black, test_black$target)
+  
+  r2_white <- R2(pred_white, test_white$target)
+  mae_w    <- MAE(pred_white, test_white$target)
+  rmse_w   <- RMSE(pred_white, test_white$target)
+  
+  r2_snow  <- R2(pred_snow, test_snow$target)
+  mae_s    <- MAE(pred_snow, test_snow$target)
+  rmse_s   <- RMSE(pred_snow, test_snow$target)
+  
+  # Append this iteration’s results
+  results <- rbind(
+    results,
+    data.frame(
+      file_name        = names(csv_list)[i],
+      r_squared_black  = r2_black,
+      mae_black        = mae_b,
+      rmse_black       = rmse_b,
+      r_squared_white  = r2_white,
+      mae_white        = mae_w,
+      rmse_white       = rmse_w,
+      r_squared_snow   = r2_snow,
+      mae_snow         = mae_s,
+      rmse_snow        = rmse_s
+    )
+  )
+}
+
+# Clean up and save final results and models
+results_cleaned_enet <- results %>%
+  mutate(antecedents = as.numeric(str_extract(file_name, "\\d+(?=\\.csv)"))) %>%
+  select(-file_name)
+
+write_csv(results_cleaned_enet, here("Data","models","enet.csv"))
+write_rds(antecedents_all_models_enet, here("Data","models","enet.rds"))
+```
+
+### GAM (Generalized Additive Model)
+
+```{r}
+#| message: false
+#| warning: false
+
+# Initialize performance metrics storage
+results <- data.frame(
+  file_name        = character(),
+  r_squared_black  = numeric(),
+  mae_black        = numeric(),
+  rmse_black       = numeric(),
+  r_squared_white  = numeric(),
+  mae_white        = numeric(),
+  rmse_white       = numeric(),
+  r_squared_snow   = numeric(),
+  mae_snow         = numeric(),
+  rmse_snow        = numeric()
+)
+
+# Set up cross‐validation
+train_control <- trainControl(method = "cv", number = 10)
+
+# Prepare list to store GAM models
+antecedents_all_models_gam <- list()
+
+# Loop over each antecedent dataset
+for (i in seq_along(csv_list)) {
+  
+  # Extract predictors and response vectors
+  predictors     <- csv_list[[i]] %>% select(doy_sep1, tave_c:wnd_spd_m_s, urban:Elevation, -water)
+  targets_black  <- csv_list[[i]]$black_cm
+  targets_white  <- csv_list[[i]]$white_cm
+  targets_snow   <- csv_list[[i]]$snow_depth_cm
+  
+  # Create reproducible training/testing splits
+  set.seed(1324)
+  idx_black <- createDataPartition(targets_black, p = 0.8, list = FALSE)
+  idx_white <- createDataPartition(targets_white, p = 0.8, list = FALSE)
+  idx_snow  <- createDataPartition(targets_snow,  p = 0.8, list = FALSE)
+  
+  train_black <- data.frame(predictors[idx_black, ], target = targets_black[idx_black])
+  test_black  <- data.frame(predictors[-idx_black,], target = targets_black[-idx_black])
+  
+  train_white <- data.frame(predictors[idx_white, ], target = targets_white[idx_white])
+  test_white  <- data.frame(predictors[-idx_white,], target = targets_white[-idx_white])
+  
+  train_snow  <- data.frame(predictors[idx_snow, ],  target = targets_snow[idx_snow])
+  test_snow   <- data.frame(predictors[-idx_snow,],   target = targets_snow[-idx_snow])
+  
+  # Fit GAM for each response
+  gam_formula <- target ~ 
+    s(tave_c, k = 10) + s(trange_c, k = 10) + s(rain_cm, k = 10) +
+    s(snw_cm, k = 10) + s(srad_w_m2, k = 10) + s(wnd_spd_m_s, k = 10) +
+    doy_sep1 + urban + cropland + grassland + forest + barren +
+    Lake_area + Shore_len + Shore_dev + Vol_total +
+    Depth_avg + Elevation
+  
+  model_black <- gam(gam_formula, data = train_black, method = "REML")
+  model_white <- gam(gam_formula, data = train_white, method = "REML")
+  model_snow  <- gam(gam_formula, data = train_snow,  method = "REML")
+  
+  # Store fitted models
+  antecedents_all_models_gam[[names(csv_list)[i]]] <- list(
+    black = model_black,
+    white = model_white,
+    snow  = model_snow
+  )
+  
+  # Generate predictions
+  pred_black <- predict(model_black, newdata = test_black)
+  pred_white <- predict(model_white, newdata = test_white)
+  pred_snow  <- predict(model_snow,  newdata = test_snow)
+  
+  # Compute performance metrics
+  r2_b  <- R2(pred_black, test_black$target)
+  mae_b <- MAE(pred_black, test_black$target)
+  rmse_b<- RMSE(pred_black, test_black$target)
+  
+  r2_w  <- R2(pred_white, test_white$target)
+  mae_w <- MAE(pred_white, test_white$target)
+  rmse_w<- RMSE(pred_white, test_white$target)
+  
+  r2_s  <- R2(pred_snow, test_snow$target)
+  mae_s <- MAE(pred_snow, test_snow$target)
+  rmse_s<- RMSE(pred_snow, test_snow$target)
+  
+  # Append this run’s metrics
+  results <- rbind(
+    results,
+    data.frame(
+      file_name        = names(csv_list)[i],
+      r_squared_black  = r2_b,  mae_black = mae_b,  rmse_black = rmse_b,
+      r_squared_white  = r2_w,  mae_white = mae_w,  rmse_white = rmse_w,
+      r_squared_snow   = r2_s,  mae_snow  = mae_s,  rmse_snow  = rmse_s
+    )
+  )
+}
+
+# Clean up and save outputs
+results_cleaned_gam <- results %>%
+  mutate(antecedents = as.numeric(str_extract(file_name, "\\d+(?=\\.csv)"))) %>%
+  select(-file_name)
+
+write_csv(results_cleaned_gam, here("Data","models","gam_liter.csv"))
+write_rds(antecedents_all_models_gam, here("Data","models","gam_liter.rds"))
+```
+
+### Decision Tree
+
+```{r}
+#| message: false
+#| warning: false
+
+results <- data.frame(file_name = character(), 
+                      r_squared_black = numeric(),
+                      mae_black = numeric(), 
+                      rmse_black = numeric(),
+                      r_squared_white = numeric(),
+                      mae_white = numeric(), 
+                      rmse_white = numeric(),
+                      r_squared_snow = numeric(), 
+                      mae_snow = numeric(), 
+                      rmse_snow = numeric())
+
+# Set up train control for cross-validation
+train_control <- trainControl(method = "cv", number = 10)
+
+# Set up the grid for hyperparameter tuning (only 'cp' for rpart)
+tune_grid <- expand.grid(cp = seq(0.001, 0.1, by = 0.01))
+
+antecedents_all_models_rpart <- list()
+# Loop through all dataframes in the list and apply the function
+for (i in seq_along(csv_list)) {
+  
+  # Extract the predictors and targets for the current dataframe
+  predictors <- csv_list[[i]] %>% select(doy_sep1, tave_c:wnd_spd_m_s, urban:Elevation, -water)
+  targets_black <- csv_list[[i]]$black_cm
+  targets_white <- csv_list[[i]]$white_cm
+  targets_snow <- csv_list[[i]]$snow_depth_cm
+  
+  # Split data into training (70%) and testing (30%) sets
+  set.seed(1324) # for reproducibility
+  train_index_black <- createDataPartition(targets_black, p = 0.8, list = FALSE)
+  train_index_white <- createDataPartition(targets_white, p = 0.8, list = FALSE)
+  train_index_snow <- createDataPartition(targets_snow, p = 0.8, list = FALSE)
+  
+  # Split data for black_cm
+  train_black <- data.frame(predictors[train_index_black, ], target = targets_black[train_index_black])
+  test_black <- data.frame(predictors[-train_index_black, ], target = targets_black[-train_index_black])
+  
+  # Split data for white_cm
+  train_white <- data.frame(predictors[train_index_white, ], target = targets_white[train_index_white])
+  test_white <- data.frame(predictors[-train_index_white, ], target = targets_white[-train_index_white])
+  
+  # Split data for snow_depth_cm
+  train_snow <- data.frame(predictors[train_index_snow, ], target = targets_snow[train_index_snow])
+  test_snow <- data.frame(predictors[-train_index_snow, ], target = targets_snow[-train_index_snow])
+  
+  # Train decision tree models using rpart with hyperparameter tuning (cp only)
+  model_black <- train(target ~ ., data = train_black, method = "rpart", 
+                       trControl = train_control, tuneGrid = tune_grid)
+  model_white <- train(target ~ ., data = train_white, method = "rpart", 
+                       trControl = train_control, tuneGrid = tune_grid)
+  model_snow <- train(target ~ ., data = train_snow, method = "rpart", 
+                      trControl = train_control, tuneGrid = tune_grid)
+  
+  antecedents_all_models_rpart[[names(csv_list)[i]]] <- list(black = model_black,
+                                                             white = model_white,
+                                                             snow = model_snow)
+  # Predict on the test set for black, white, and snow targets
+  predictions_black <- predict(model_black, newdata = test_black)
+  predictions_white <- predict(model_white, newdata = test_white)
+  predictions_snow <- predict(model_snow, newdata = test_snow)
+  
+  # Calculate performance metrics for black_cm
+  r_squared_black <- R2(predictions_black, test_black$target)
+  mae_black <- MAE(predictions_black, test_black$target)
+  rmse_black <- RMSE(predictions_black, test_black$target)
+  
+  # Calculate performance metrics for white_cm
+  r_squared_white <- R2(predictions_white, test_white$target)
+  mae_white <- MAE(predictions_white, test_white$target)
+  rmse_white <- RMSE(predictions_white, test_white$target)
+  
+  # Calculate performance metrics for snow_depth_cm
+  r_squared_snow <- R2(predictions_snow, test_snow$target)
+  mae_snow <- MAE(predictions_snow, test_snow$target)
+  rmse_snow <- RMSE(predictions_snow, test_snow$target)
+  
+  # Append results to the results dataframe
+  results <- rbind(results, data.frame(
+    file_name = names(csv_list)[i], 
+    r_squared_black = r_squared_black,
+    mae_black = mae_black, 
+    rmse_black = rmse_black,
+    r_squared_white = r_squared_white, 
+    mae_white = mae_white, 
+    rmse_white = rmse_white,
+    r_squared_snow = r_squared_snow, 
+    mae_snow = mae_snow, 
+    rmse_snow = rmse_snow
+  ))
+}
+
+
+# Print the final dataframe with filenames and R-squared, MAE, and RMSE values
+results_cleaned_rpart <- results %>%
+  mutate(antecedents = as.numeric(str_extract(file_name, "\\d+(?=\\.csv)"))) %>%
+  select(-file_name)
+
+write_csv(results_cleaned_rpart, here("Data","models","rpart.csv"))
+write_rds(antecedents_all_models_rpart,here("Data","models","rpart.rds"))
+```
+
+### KNN (K-Nearest Neighbors)
+
+```{r}
+#| message: false
+#| warning: false
+
+# Initialize performance metrics storage
+results <- data.frame(
+  file_name        = character(), 
+  r_squared_black  = numeric(),
+  mae_black        = numeric(), 
+  rmse_black       = numeric(),
+  r_squared_white  = numeric(),
+  mae_white        = numeric(), 
+  rmse_white       = numeric(),
+  r_squared_snow   = numeric(), 
+  mae_snow         = numeric(), 
+  rmse_snow        = numeric()
+)
+
+# Set up cross‐validation and tuning grid for rpart
+train_control <- trainControl(method = "cv", number = 10)
+tune_grid     <- expand.grid(cp = seq(0.001, 0.1, by = 0.01))
+
+# Prepare list to store fitted rpart models
+antecedents_all_models_rpart <- list()
+
+# Iterate over each antecedent dataset
+for (i in seq_along(csv_list)) {
+  
+  # Prepare predictors and response vectors
+  predictors    <- csv_list[[i]] %>% select(doy_sep1, tave_c:wnd_spd_m_s, urban:Elevation, -water)
+  targets_black <- csv_list[[i]]$black_cm
+  targets_white <- csv_list[[i]]$white_cm
+  targets_snow  <- csv_list[[i]]$snow_depth_cm
+  
+  # Create reproducible training/testing splits
+  set.seed(1324)
+  idx_black <- createDataPartition(targets_black, p = 0.8, list = FALSE)
+  idx_white <- createDataPartition(targets_white, p = 0.8, list = FALSE)
+  idx_snow  <- createDataPartition(targets_snow,  p = 0.8, list = FALSE)
+  
+  train_black <- data.frame(predictors[idx_black, ], target = targets_black[idx_black])
+  test_black  <- data.frame(predictors[-idx_black,], target = targets_black[-idx_black])
+  
+  train_white <- data.frame(predictors[idx_white, ], target = targets_white[idx_white])
+  test_white  <- data.frame(predictors[-idx_white,], target = targets_white[-idx_white])
+  
+  train_snow  <- data.frame(predictors[idx_snow, ],  target = targets_snow[idx_snow])
+  test_snow   <- data.frame(predictors[-idx_snow,],   target = targets_snow[-idx_snow])
+  
+  # Fit decision tree models with complexity‐parameter tuning
+  model_black <- train(
+    target ~ ., data = train_black, method = "rpart",
+    trControl = train_control, tuneGrid = tune_grid
+  )
+  model_white <- train(
+    target ~ ., data = train_white, method = "rpart",
+    trControl = train_control, tuneGrid = tune_grid
+  )
+  model_snow  <- train(
+    target ~ ., data = train_snow,  method = "rpart",
+    trControl = train_control, tuneGrid = tune_grid
+  )
+  
+  # Store fitted models
+  antecedents_all_models_rpart[[names(csv_list)[i]]] <- list(
+    black = model_black,
+    white = model_white,
+    snow  = model_snow
+  )
+  
+  # Generate predictions on the test sets
+  pred_black <- predict(model_black, newdata = test_black)
+  pred_white <- predict(model_white, newdata = test_white)
+  pred_snow  <- predict(model_snow,  newdata = test_snow)
+  
+  # Compute performance metrics
+  r2_b  <- R2(pred_black, test_black$target)
+  mae_b <- MAE(pred_black, test_black$target)
+  rmse_b<- RMSE(pred_black, test_black$target)
+  
+  r2_w  <- R2(pred_white, test_white$target)
+  mae_w <- MAE(pred_white, test_white$target)
+  rmse_w<- RMSE(pred_white, test_white$target)
+  
+  r2_s  <- R2(pred_snow, test_snow$target)
+  mae_s <- MAE(pred_snow, test_snow$target)
+  rmse_s<- RMSE(pred_snow, test_snow$target)
+  
+  # Append this run’s metrics to results
+  results <- rbind(
+    results,
+    data.frame(
+      file_name        = names(csv_list)[i],
+      r_squared_black  = r2_b,  mae_black = mae_b,  rmse_black = rmse_b,
+      r_squared_white  = r2_w,  mae_white = mae_w,  rmse_white = rmse_w,
+      r_squared_snow   = r2_s,  mae_snow  = mae_s,  rmse_snow  = rmse_s
+    )
+  )
+}
+
+# Clean and save final metrics and models
+results_cleaned_rpart <- results %>%
+  mutate(antecedents = as.numeric(str_extract(file_name, "\\d+(?=\\.csv)"))) %>%
+  select(-file_name)
+
+write_csv(results_cleaned_rpart, here("Data","models","rpart.csv"))
+write_rds(antecedents_all_models_rpart, here("Data","models","rpart.rds"))
+```
+
+### Random Forest
+
+```{r}
+#| message: false
+#| warning: false
+
+# Parallel backend setup
+num_cores <- detectCores() - 1
+cl        <- makeCluster(num_cores)
+registerDoParallel(cl)
+
+# Initialize storage and tuning parameters
+results_list               <- list()
+antecedents_all_models_rf  <- list()
+train_control              <- trainControl(method = "cv", number = 10)
+tune_grid                  <- expand.grid(.mtry = seq(2, 10, by = 2))
+
+# Parallel model training and evaluation
+output_list <- foreach(i = seq_along(csv_list), .packages = c('caret','dplyr')) %dopar% {
+  predictors     <- csv_list[[i]] %>% select(doy_sep1, tave_c:wnd_spd_m_s, urban:Elevation, -water)
+  targets_black  <- csv_list[[i]]$black_cm
+  targets_white  <- csv_list[[i]]$white_cm
+  targets_snow   <- csv_list[[i]]$snow_depth_cm
+
+  set.seed(1324)
+  idx_black <- createDataPartition(targets_black, p = 0.8, list = FALSE)
+  idx_white <- createDataPartition(targets_white, p = 0.8, list = FALSE)
+  idx_snow  <- createDataPartition(targets_snow,  p = 0.8, list = FALSE)
+
+  train_black <- data.frame(predictors[idx_black, ], target = targets_black[idx_black])
+  test_black  <- data.frame(predictors[-idx_black,], target = targets_black[-idx_black])
+  train_white <- data.frame(predictors[idx_white, ], target = targets_white[idx_white])
+  test_white  <- data.frame(predictors[-idx_white,], target = targets_white[-idx_white])
+  train_snow  <- data.frame(predictors[idx_snow, ],  target = targets_snow[idx_snow])
+  test_snow   <- data.frame(predictors[-idx_snow,],   target = targets_snow[-idx_snow])
+
+  model_black <- train(target ~ ., data = train_black, method = "rf",
+                       trControl = train_control, tuneGrid = tune_grid, ntree = 500)
+  model_white <- train(target ~ ., data = train_white, method = "rf",
+                       trControl = train_control, tuneGrid = tune_grid, ntree = 500)
+  model_snow  <- train(target ~ ., data = train_snow,  method = "rf",
+                       trControl = train_control, tuneGrid = tune_grid, ntree = 500)
+
+  pred_black <- predict(model_black, newdata = test_black)
+  pred_white <- predict(model_white, newdata = test_white)
+  pred_snow  <- predict(model_snow,  newdata = test_snow)
+
+  r2_b   <- R2(pred_black, test_black$target)
+  mae_b  <- MAE(pred_black, test_black$target)
+  rmse_b <- RMSE(pred_black, test_black$target)
+
+  r2_w   <- R2(pred_white, test_white$target)
+  mae_w  <- MAE(pred_white, test_white$target)
+  rmse_w <- RMSE(pred_white, test_white$target)
+
+  r2_s   <- R2(pred_snow, test_snow$target)
+  mae_s  <- MAE(pred_snow, test_snow$target)
+  rmse_s <- RMSE(pred_snow, test_snow$target)
+
+  list(
+    results = list(
+      file_name        = names(csv_list)[i],
+      r_squared_black  = r2_b, mae_black = mae_b, rmse_black = rmse_b,
+      r_squared_white  = r2_w, mae_white = mae_w, rmse_white = rmse_w,
+      r_squared_snow   = r2_s, mae_snow  = mae_s, rmse_snow  = rmse_s
+    ),
+    models = list(black = model_black, white = model_white, snow = model_snow)
+  )
+}
+
+# Teardown parallel backend
+stopCluster(cl)
+
+# Organize and save results
+results_list              <- lapply(output_list, `[[`, "results")
+antecedents_all_models_rf <- lapply(output_list, `[[`, "models")
+results_df                <- do.call(rbind, results_list) %>%
+  as.data.frame() %>%
+  mutate(
+    file_name = as.character(file_name),
+    across(where(is.list), ~ as.numeric(unlist(.)))
+  )
+
+results_cleaned_rf <- results_df %>%
+  mutate(antecedents = as.numeric(str_extract(file_name, "\\d+(?=\\.csv)"))) %>%
+  select(-file_name)
+
+write_csv(results_cleaned_rf,  here("Data","models","rf.csv"))
+names(antecedents_all_models_rf) <- results_df$file_name
+write_rds(antecedents_all_models_rf, here("Data","models","rf.rds"))
+
+```
+
+## ML performance against antecedents
+
+```{r}
+#| message: false
+#| warning: false
+
+# List all model result CSVs in the models directory
+ml_results_list <- list.files(here("Data","models"), 
+                              pattern = ".csv", 
+                              full.names = TRUE)
+  
+# Read each CSV into a list and name by filename
+list_ml_results_data <- lapply(ml_results_list, read_csv)
+names(list_ml_results_data) <- basename(ml_results_list)
+
+# Combine list into one data frame and clean up the Model column
+ml_results_df <- bind_rows(list_ml_results_data, .id = "Model") %>% 
+  mutate(Model = str_remove(Model,".csv"))
+
+# Reshape metrics into long format and classify metric type and ice variable
+ml_results_long <- ml_results_df %>% 
+  pivot_longer(cols = starts_with("r_squared") | starts_with("mae") | starts_with("rmse"), 
+               names_to = "metric", values_to = "value") %>% 
+  mutate(type = if_else(str_detect(metric,"r_squared"), "R-squared",
+                        if_else(str_detect(metric,"mae"), "MAE", "RMSE")),
+         model = if_else(str_detect(metric,"black"), "Black Ice", 
+                         if_else(str_detect(metric,"white"), "White Ice", "Snow Depth"))) %>%
+  # Rename file-based model identifiers to descriptive names
+  mutate(Model = case_when(
+    str_detect(Model, "enet")  ~ "Elastic-Net",
+    str_detect(Model, "gam")   ~ "GAM",
+    str_detect(Model, "knn")   ~ "K-NN",
+    str_detect(Model, "rpart") ~ "Decision Tree",
+    str_detect(Model, "rf")    ~ "Random Forest",
+    TRUE                        ~ Model
+  )) %>% 
+  select(Model, antecedents, metric = type, ice_type = model, value) %>% 
+  # Flag the maximum R-squared in each model/ice_type group
+  group_by(Model, metric, ice_type) %>% 
+  mutate(flag = if_else(value == max(value) & !(metric %in% c("MAE", "RMSE")), TRUE, FALSE)) %>%
+  ungroup() %>% 
+  # Set the plotting order for the Model factor
+  mutate(Model = factor(Model, levels = c("Random Forest", "K-NN", "Decision Tree", "GAM", "Elastic-Net")))
+
+# Plot R-squared vs. antecedent window for Black and White Ice across models
+ml_results_long %>% 
+  filter(ice_type != "Snow Depth", metric == "R-squared") %>% 
+  ggplot(aes(x = antecedents, y = value, color = ice_type)) +
+  geom_line(linewidth = 2) +                       # draw lines for each ice type
+  geom_point(aes(size = flag, fill = flag),       # highlight best points
+             shape = 21, stroke = 1) +  
+  scale_size_manual(values = c(3, 4.5)) +          # adjust point sizes
+  scale_fill_manual(values = c("TRUE" = "red", 
+                               "FALSE" = "black")) +  
+  scale_color_manual(values = c("Black Ice" = "darkblue",
+                                "White Ice" = "lightblue")) +
+  labs(x = "Antecedents", y = "R-squared", 
+       title = "R-squared vs Antecedents") +
+  scale_x_continuous(breaks = c(1, 15, 30, 45, 60, 75, 90, 
+                                105, 120, 135, 150, 165, 180, 195, 210)) +
+  facet_wrap(~ Model) +                            # separate panels per model
+  theme_minimal(base_size = 16) +
+  theme(
+    plot.title       = element_text(size = 20, face = "bold"),
+    axis.title       = element_text(size = 18, face = "bold"),
+    axis.text.x      = element_text(size = 13, face = "bold",
+                                    angle = 90, hjust = 1),
+    axis.text.y      = element_text(size = 15, face = "bold"),
+    strip.text       = element_text(size = 16),
+    strip.background = element_rect(fill = "lightgray"),
+    panel.border     = element_rect(color = "black", fill = NA, size = 1),
+    legend.position  = "none"
+  )
+
+```
